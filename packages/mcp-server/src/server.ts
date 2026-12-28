@@ -123,7 +123,7 @@ const handler = new McpToolHandler();
 
 // List available tools
 server.setRequestHandler(ListToolsRequestSchema, async () => {
-    // Ensure handler is initialized
+    // Ensure the dynamic tools are loaded
     await handler.initialize();
 
     // Combine static, creator, and skill tools
@@ -191,25 +191,38 @@ server.onerror = (error) => {
     console.error('[MCP Server Error]', error);
 };
 
-// Graceful shutdown
-process.on('SIGINT', () => {
-    void (async () => {
-        console.error('[MCP Server] Shutting down...');
-        await server.close();
-        process.exit(0);
-    })();
-});
+/** Longest time a disconnected server stays alive to finish running commands. */
+const SHUTDOWN_LIMIT_MS = 10 * 60 * 1000;
 
-process.on('SIGTERM', () => {
-    void (async () => {
-        console.error('[MCP Server] Shutting down...');
-        await server.close();
-        process.exit(0);
-    })();
-});
+let shuttingDown = false;
+
+/**
+ * Closes the connection and lets running work finish.
+ *
+ * Node.js exits by itself once no child process is left. Exiting right away
+ * would break the pipe of a running ansible-doc and lose the index it builds.
+ */
+async function shutdown(): Promise<void> {
+    if (shuttingDown) {
+        return;
+    }
+    shuttingDown = true;
+    console.error('[MCP Server] Shutting down once running commands have finished...');
+    setTimeout(() => process.exit(1), SHUTDOWN_LIMIT_MS).unref();
+    await server.close();
+    process.stdin.destroy();
+}
+
+process.on('SIGINT', () => void shutdown());
+process.on('SIGTERM', () => void shutdown());
+process.stdin.on('end', () => void shutdown());
+
+// The client may close these pipes while the server is still finishing
+process.stdout.on('error', () => void shutdown());
+process.stderr.on('error', () => void shutdown());
 
 // Start the server
-/** Initializes services and connects the MCP server over stdio transport. */
+/** Connects the MCP server over stdio transport, then loads tools and the plugin index. */
 async function main() {
     console.error('[MCP Server] Starting Ansible MCP server...');
 
@@ -226,15 +239,14 @@ async function main() {
             }
         }
 
-        // Initialize handler (loads collections, creator schema, skills, etc.)
-        await handler.initialize();
-        console.error('[MCP Server] Handler initialized');
-
-        // Connect via stdio
+        // Connect via stdio before loading anything, as clients limit the connection time
         const transport = new StdioServerTransport();
         await server.connect(transport);
 
         console.error('[MCP Server] Connected and ready');
+
+        await Promise.all([handler.initialize(), handler.buildIndex()]);
+        console.error('[MCP Server] Handler initialized');
     } catch (error) {
         console.error('[MCP Server] Failed to start:', error);
         process.exit(1);

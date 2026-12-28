@@ -276,6 +276,42 @@ describe('CollectionsService', () => {
         expect(options.maxBuffer).toBeGreaterThan(160_000_000);
     });
 
+    describe('concurrent loads', () => {
+        const dumpCount = () =>
+            runToolMock.mock.calls.filter(([tool]) => tool === 'ansible-doc').length;
+
+        it('refresh waits for the load in progress', async () => {
+            const svc = CollectionsService.getInstance();
+            const first = svc.refresh();
+            await svc.refresh();
+
+            expect(svc.listCollectionNames()).toEqual(['ansible.builtin']);
+            await first;
+            expect(dumpCount()).toBe(1);
+        });
+
+        it('forceRefresh calls made during a load share one later load', async () => {
+            const svc = CollectionsService.getInstance();
+            await Promise.all([svc.refresh(), svc.forceRefresh(), svc.forceRefresh()]);
+
+            expect(dumpCount()).toBe(2);
+            expect(svc.isLoading()).toBe(false);
+        });
+    });
+
+    it('replaces the cache file atomically', async () => {
+        const cacheDir = path.join(tmpDir, '.cache', 'ansible-environments');
+        const cacheFile = path.join(cacheDir, 'collections-metadata.json');
+        fs.mkdirSync(cacheDir, { recursive: true });
+        fs.writeFileSync(cacheFile, 'old');
+        const oldInode = fs.statSync(cacheFile, { bigint: true }).ino;
+        await CollectionsService.getInstance().forceRefresh();
+
+        // A new inode shows that the old file was replaced rather than rewritten
+        expect(fs.statSync(cacheFile, { bigint: true }).ino).not.toBe(oldInode);
+        expect(fs.readdirSync(cacheDir)).toEqual(['collections-metadata.json']);
+    });
+
     describe('failed loads', () => {
         const cacheFile = () =>
             path.join(tmpDir, '.cache', 'ansible-environments', 'collections-metadata.json');

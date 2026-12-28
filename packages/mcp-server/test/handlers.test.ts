@@ -61,9 +61,11 @@ const hoisted = vi.hoisted(() => {
     const installCollection = vi.fn().mockResolvedValue('Collection installed successfully');
     const isLoaded = vi.fn(() => true);
     const getLoadError = vi.fn((): string | null => null);
+    const isLoading = vi.fn(() => false);
 
     const collectionsInstance = {
         getLoadError,
+        isLoading,
         getPluginDocumentation,
         isLoaded,
         forceRefresh,
@@ -285,6 +287,7 @@ vi.mock('@ansible/developer-services', async (importOriginal) => {
 });
 
 import { McpToolHandler } from '../src/handlers';
+import { PluginSearchIndex } from '../src/pluginSearch';
 import type { McpToolResult, McpErrorDetail } from '../src/tools';
 import { ToxAnsibleService } from '@ansible/developer-services';
 
@@ -468,9 +471,46 @@ describe('McpToolHandler', () => {
         expect(err.message).toContain('Unknown creator tool');
     });
 
+    describe('while the collection index is loading', () => {
+        const pending = new Promise<void>(() => undefined);
+
+        beforeEach(() => {
+            vi.useFakeTimers();
+            hoisted.isLoaded.mockReturnValue(false);
+            hoisted.collectionsInstance.isLoading.mockReturnValue(true);
+            hoisted.collectionsInstance.refresh.mockReturnValue(pending);
+            Reflect.set(PluginSearchIndex.getInstance(), '_built', false);
+        });
+
+        afterEach(() => {
+            vi.useRealTimers();
+            hoisted.collectionsInstance.isLoading.mockReturnValue(false);
+        });
+
+        it.each([
+            ['search_ansible_plugins', { query: 'copy' }],
+            ['list_ansible_collections', {}],
+            ['get_collection_plugins', { collection: 'ansible.builtin' }],
+        ])('%s asks the client to retry instead of timing out', async (tool, args) => {
+            const call = handler.handleTool(tool, args);
+            await vi.advanceTimersByTimeAsync(20_000);
+            const err = parseError(await call);
+
+            expect(err.code).toBe('SERVICE_UNAVAILABLE');
+            expect(err.recoverability).toBe('retry');
+            expect(hoisted.forceRefresh).not.toHaveBeenCalled();
+        });
+
+        it('initialize does not wait for the index', async () => {
+            await expect(handler.initialize()).resolves.toBeUndefined();
+        });
+    });
+
     describe('when the collection index failed to load', () => {
         beforeEach(() => {
             hoisted.getLoadError.mockReturnValue('ansible-doc failed: boom');
+            hoisted.isLoaded.mockReturnValue(false);
+            hoisted.collectionsInstance.refresh.mockResolvedValue(undefined);
         });
 
         afterEach(() => {

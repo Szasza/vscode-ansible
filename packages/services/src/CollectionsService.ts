@@ -249,6 +249,7 @@ function writeCollectionsCache(
         return false;
     }
 
+    const tempPath = `${cachePath}.${String(process.pid)}.tmp`;
     try {
         const docsObj = Object.create(null) as Record<string, PluginData>;
         for (const [key, data] of pluginDocs) {
@@ -268,10 +269,13 @@ function writeCollectionsCache(
             pluginDocs: docsObj,
         };
 
-        fs.writeFileSync(cachePath, JSON.stringify(cache), 'utf8');
+        // Rename a finished file into place so an interrupted write cannot corrupt the cache
+        fs.writeFileSync(tempPath, JSON.stringify(cache), 'utf8');
+        fs.renameSync(tempPath, cachePath);
         return true;
     } catch (error) {
         console.error('Failed to write collections cache:', error);
+        fs.rmSync(tempPath, { force: true });
         return false;
     }
 }
@@ -339,6 +343,8 @@ export class CollectionsService {
     private _collections = new Map<string, CollectionData>();
     private _pluginDocs = new Map<string, PluginData>();
     private _loading = false;
+    private _activeLoad: Promise<void> | undefined;
+    private _queuedLoad: Promise<void> | undefined;
     private _loaded = false;
     private _loadError: string | null = null;
     private _backgroundRefreshing = false;
@@ -506,11 +512,13 @@ export class CollectionsService {
      * Refresh the collections data
      * - If cache exists, load from cache immediately and refresh in background
      * - If no cache, show loading state while fetching
+     * - If a load is already running, wait for it
      * - Never blanks the view - keeps existing data visible during refresh
      */
     public async refresh(): Promise<void> {
         if (this._loading) {
-            this._log('Refresh skipped - already loading');
+            this._log('Refresh joined the load in progress');
+            await this._activeLoad;
             return;
         }
 
@@ -535,37 +543,47 @@ export class CollectionsService {
 
         this._log('No cache found, doing full load');
 
-        // No cache - do full load with loading state
-        this._loading = true;
-        (this._onDidChange as { fire: () => void }).fire();
-
-        try {
-            await this._doFullLoad();
-            this._loaded = true;
-
-            // Save to cache
-            writeCollectionsCache(this._collections, this._pluginDocs);
-            this._log(
-                `Full load complete, ${String(this._collections.size)} collections, ${String(this._pluginDocs.size)} plugin docs cached`,
-            );
-        } catch (error) {
-            this._loadError = error instanceof Error ? error.message : String(error);
-            this._log(`Full load failed: ${this._loadError}`);
-        } finally {
-            this._loading = false;
-            (this._onDidChange as { fire: () => void }).fire();
-        }
+        await this._startLoad('Full load');
     }
 
     /**
      * Force a fresh refresh of collections, bypassing cache
-     * Use this when you need the absolute latest collection data
+     * Use this when you need the absolute latest collection data.
+     * A load that is already running may predate the caller's change, so one
+     * more load is queued behind it and shared by everyone waiting.
      */
     public async forceRefresh(): Promise<void> {
-        this._log('Force refresh requested - doing full load');
-        this._loading = true;
-        (this._onDidChange as { fire: () => void }).fire();
+        if (!this._activeLoad) {
+            this._log('Force refresh requested - doing full load');
+            await this._startLoad('Force refresh');
+            return;
+        }
+        this._queuedLoad ??= this._activeLoad.then(() => {
+            this._queuedLoad = undefined;
+            return this.forceRefresh();
+        });
+        await this._queuedLoad;
+    }
 
+    /**
+     * Runs a full load that concurrent callers can wait for.
+     *
+     * @param label - Name of the operation used in log messages.
+     * @returns Promise that resolves when the load has succeeded or failed.
+     */
+    private _startLoad(label: string): Promise<void> {
+        this._loading = true;
+        this._activeLoad = this._runLoad(label);
+        (this._onDidChange as { fire: () => void }).fire();
+        return this._activeLoad;
+    }
+
+    /**
+     * Loads and caches collections, recording the reason when that fails.
+     *
+     * @param label - Name of the operation used in log messages.
+     */
+    private async _runLoad(label: string): Promise<void> {
         try {
             await this._doFullLoad();
             this._loaded = true;
@@ -573,13 +591,14 @@ export class CollectionsService {
             // Save to cache
             writeCollectionsCache(this._collections, this._pluginDocs);
             this._log(
-                `Force refresh complete, ${String(this._collections.size)} collections, ${String(this._pluginDocs.size)} plugin docs cached`,
+                `${label} complete, ${String(this._collections.size)} collections, ${String(this._pluginDocs.size)} plugin docs cached`,
             );
         } catch (error) {
             this._loadError = error instanceof Error ? error.message : String(error);
-            this._log(`Force refresh failed: ${this._loadError}`);
+            this._log(`${label} failed: ${this._loadError}`);
         } finally {
             this._loading = false;
+            this._activeLoad = undefined;
             (this._onDidChange as { fire: () => void }).fire();
         }
     }

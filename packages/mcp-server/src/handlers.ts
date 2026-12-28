@@ -71,6 +71,9 @@ const VALID_PLUGIN_TYPES = new Set([
     'vars',
 ]);
 
+/** How long a tool call waits for the index; common client request timeouts start at 60 seconds. */
+const INDEX_WAIT_MS = 20_000;
+
 const FQCN_PATTERN = /^[a-z0-9_]+\.[a-z0-9_]+$/;
 
 /** Routes MCP tool invocations to Ansible core services and local generators. */
@@ -80,12 +83,24 @@ export class McpToolHandler {
     private _taskBuilder = new TaskBuilder();
     private _creatorTools = new CreatorToolGenerator();
     private _skillTools = new SkillToolGenerator();
+    private _initializing: Promise<void> | undefined;
 
-    /** Warms the plugin search index, creator tools, and skill registry. */
+    /** Loads the creator tools and skill registry, which define the tool list. */
     async initialize(): Promise<void> {
+        this._initializing ??= (async () => {
+            try {
+                await this._creatorTools.initialize();
+                await this._skillTools.initialize();
+            } finally {
+                this._initializing = undefined;
+            }
+        })();
+        await this._initializing;
+    }
+
+    /** Builds the plugin search index, which can take over a minute without a cache. */
+    async buildIndex(): Promise<void> {
         await this._searchIndex.ensureBuilt();
-        await this._creatorTools.initialize();
-        await this._skillTools.initialize();
     }
 
     /**
@@ -215,6 +230,34 @@ export class McpToolHandler {
     // === Discovery Handlers ===
 
     /**
+     * Waits a limited time for an index load, so that clients do not time out.
+     *
+     * @param load - Index load to wait for; it continues after the time limit
+     * @returns Structured error when the index is not ready or failed to load, otherwise null
+     */
+    private async _waitForIndex(load: Promise<void>): Promise<McpToolResult | null> {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeout = new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => {
+                resolve(false);
+            }, INDEX_WAIT_MS);
+        });
+        const ready = await Promise.race([load.then(() => true), timeout]);
+        clearTimeout(timer);
+
+        if (!ready) {
+            return mcpError({
+                code: 'SERVICE_UNAVAILABLE',
+                recoverability: 'retry',
+                message: 'Installed collections are still being indexed.',
+                suggestion:
+                    'Try again in about 30 seconds. The first index of a project can take over a minute.',
+            });
+        }
+        return this._collectionIndexError();
+    }
+
+    /**
      * Reports a failed collection index load when there is no earlier data to serve.
      *
      * @returns Structured error, or null when the index is usable
@@ -251,7 +294,10 @@ export class McpToolHandler {
             });
         }
 
-        await this._searchIndex.ensureBuilt();
+        const indexError = await this._waitForIndex(this._searchIndex.ensureBuilt());
+        if (indexError) {
+            return indexError;
+        }
 
         const rawLimit = args.limit as number | undefined;
         const limit = rawLimit !== undefined ? Math.min(Math.max(1, rawLimit), 50) : undefined;
@@ -263,10 +309,6 @@ export class McpToolHandler {
         });
 
         if (results.length === 0) {
-            const indexError = this._collectionIndexError();
-            if (indexError) {
-                return indexError;
-            }
             return {
                 content: [
                     {
@@ -418,13 +460,17 @@ export class McpToolHandler {
     private async _handleListCollections(args: Record<string, unknown>): Promise<McpToolResult> {
         const service = CollectionsService.getInstance();
 
-        // Force refresh to ensure we have the latest collections
-        // This is the primary discovery tool, so freshness is important
-        await service.forceRefresh();
-
-        const indexError = this._collectionIndexError();
-        if (indexError) {
-            return indexError;
+        // This is the primary discovery tool, so freshness is important:
+        // refresh unless the first load is still running, as that is already fresh
+        if (service.isLoaded()) {
+            await service.forceRefresh();
+        } else {
+            const indexError = await this._waitForIndex(
+                service.isLoading() ? service.refresh() : service.forceRefresh(),
+            );
+            if (indexError) {
+                return indexError;
+            }
         }
 
         const loadError = service.getLoadError();
@@ -781,12 +827,10 @@ export class McpToolHandler {
         const service = CollectionsService.getInstance();
 
         if (!service.isLoaded()) {
-            await service.refresh();
-        }
-
-        const indexError = this._collectionIndexError();
-        if (indexError) {
-            return indexError;
+            const indexError = await this._waitForIndex(service.refresh());
+            if (indexError) {
+                return indexError;
+            }
         }
 
         let collectionData = service.getCollection(collection);

@@ -80,6 +80,8 @@ node mcp-server.js
 
 It communicates over stdio using the MCP JSON-RPC protocol.
 
+The server connects right away and indexes the installed collections in the background. The first index of a project can take over a minute; until it is ready, tools that need it may ask the agent to try again. If the client disconnects during indexing, the server finishes and saves the index before it exits.
+
 ### Getting the server
 
 **From CI artifacts:** Every pull request produces a standalone `mcp-server.js` file (~950KB).
